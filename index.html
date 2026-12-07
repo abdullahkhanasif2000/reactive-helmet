@@ -1,0 +1,417 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+<title>DropView — 3D model viewer</title>
+<!--
+  DropView: drag-and-drop GLB viewer with mini configurator.
+  - Raw Three.js via CDN import map — no build step, deploy this file anywhere.
+  - Default model preloaded (DamagedHelmet from Khronos glTF samples, ~3.7 MB).
+  - Responsible loading: WebGL initializes only when scrolled into view,
+    devicePixelRatio is capped, rendering pauses when the tab is hidden, and
+    prefers-reduced-motion gets a static fallback instead of a scene.
+  - Mobile: OrbitControls handles touch; the panel is a <details> sheet.
+-->
+<style>
+  :root { color-scheme: dark; }
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  html, body { height: 100%; }
+  body {
+    font-family: ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
+    background: #0f1115;
+    color: #e8ecf4;
+    overflow: hidden;
+  }
+
+  /* Full-viewport canvas container */
+  #stage { position: fixed; inset: 0; }
+  #stage canvas { display: block; width: 100%; height: 100%; touch-action: none; }
+
+  /* Static fallback + pre-init placeholder share styling */
+  .fallback {
+    position: absolute; inset: 0;
+    display: grid; place-items: center;
+    text-align: center;
+    padding: 2rem;
+    background:
+      radial-gradient(60% 50% at 30% 30%, #22304a 0%, transparent 70%),
+      radial-gradient(50% 60% at 75% 65%, #2a1f38 0%, transparent 70%),
+      #0f1115;
+  }
+  .fallback h1 { font-size: 1.4rem; margin-bottom: 0.5rem; }
+  .fallback p { color: #9aa5bd; max-width: 32rem; }
+
+  /* Drag overlay */
+  #dropzone {
+    position: fixed; inset: 0; z-index: 30;
+    display: none;
+    place-items: center;
+    background: rgb(10 14 22 / 0.85);
+    border: 3px dashed #7aa2ff;
+    font-size: 1.25rem;
+    pointer-events: none;
+  }
+  body.dragging #dropzone { display: grid; }
+
+  /* Configurator panel — a <details> so mobile gets a collapsible sheet
+     with zero JavaScript. */
+  #panel {
+    position: fixed; top: 1rem; right: 1rem; z-index: 20;
+    width: min(280px, calc(100vw - 2rem));
+    background: rgb(16 20 30 / 0.82);
+    border: 1px solid #2c364c;
+    border-radius: 12px;
+    backdrop-filter: blur(8px);
+    -webkit-backdrop-filter: blur(8px);
+    overflow: hidden;
+  }
+  #panel summary {
+    cursor: pointer;
+    padding: 0.75rem 1rem;
+    font-weight: 600;
+    list-style: none;
+    user-select: none;
+  }
+  #panel summary::before { content: "⚙ "; }
+  #panel .body { padding: 0 1rem 1rem; display: grid; gap: 0.85rem; }
+  #panel label { display: grid; gap: 0.3rem; font-size: 0.82rem; color: #b7c0d4; }
+  #panel input[type="range"] { width: 100%; }
+  #panel select, #panel button {
+    background: #1b2334; color: inherit; border: 1px solid #34405c;
+    border-radius: 6px; padding: 0.4rem 0.5rem; font: inherit; font-size: 0.85rem;
+  }
+  #panel .row { display: flex; gap: 0.5rem; align-items: center; justify-content: space-between; }
+  #panel input[type="color"] {
+    width: 2.4rem; height: 1.8rem; border: 1px solid #34405c;
+    border-radius: 6px; background: none; padding: 0;
+  }
+
+  /* Perf HUD (the FE-10 lens, always on) */
+  #hud {
+    position: fixed; left: 0.75rem; bottom: 0.75rem; z-index: 20;
+    font: 12px/1.4 ui-monospace, monospace;
+    color: #8fa0c0;
+    background: rgb(10 14 22 / 0.6);
+    padding: 0.3rem 0.6rem;
+    border-radius: 6px;
+    white-space: pre;
+  }
+
+  @media (max-width: 640px) {
+    #panel { top: auto; bottom: 0; left: 0; right: 0; width: 100%; border-radius: 14px 14px 0 0; }
+    #hud { bottom: auto; top: 0.75rem; left: 0.75rem; }
+  }
+</style>
+<base target="_blank">
+</head>
+<body>
+
+<div id="stage">
+  <div class="fallback" id="placeholder">
+    <div>
+      <h1>DropView</h1>
+      <p>3D stage loads when you reach it — or drop any <code>.glb</code> file anywhere on this page.</p>
+    </div>
+  </div>
+</div>
+
+<div id="dropzone"><p>Drop a .glb / .gltf file to load it</p></div>
+
+<details id="panel" open>
+  <summary>Configurator</summary>
+  <div class="body">
+    <div class="row">
+      <label for="color" style="display:flex">Material color</label>
+      <input type="color" id="color" value="#cccccc" />
+    </div>
+    <label>Metalness <span id="metalness-v">0.9</span>
+      <input type="range" id="metalness" min="0" max="1" step="0.01" value="0.9" />
+    </label>
+    <label>Roughness <span id="roughness-v">0.4</span>
+      <input type="range" id="roughness" min="0" max="1" step="0.01" value="0.4" />
+    </label>
+    <label class="row">Wireframe
+      <input type="checkbox" id="wireframe" />
+    </label>
+    <label>Environment preset
+      <select id="preset">
+        <option value="studio">Studio (softbox)</option>
+        <option value="void">Void (rim lights)</option>
+        <option value="warm">Warm dusk</option>
+      </select>
+    </label>
+    <label>Auto-rotate speed <span id="speed-v">1.0</span>
+      <input type="range" id="speed" min="0" max="5" step="0.1" value="1" />
+    </label>
+    <button id="reset">Reset view &amp; material</button>
+    <p style="font-size:0.75rem;color:#6b7690">Current model: <span id="model-name">Damaged Helmet (sample)</span></p>
+  </div>
+</details>
+
+<div id="hud">—</div>
+
+<script type="importmap">
+{
+  "imports": {
+    "three": "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js",
+    "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/"
+  }
+}
+</script>
+
+<script type="module">
+import * as THREE from "three";
+import { GLTFLoader } from "three/addons/loaders/GLTFLoader.js";
+import { OrbitControls } from "three/addons/controls/OrbitControls.js";
+import { RoomEnvironment } from "three/addons/environments/RoomEnvironment.js";
+
+/* ------------------------------------------------------------------
+   0. Motion policy FIRST: reduced-motion users never pay for WebGL.
+------------------------------------------------------------------ */
+const reducedMotion = matchMedia("(prefers-reduced-motion: reduce)").matches;
+const stage = document.getElementById("stage");
+
+if (reducedMotion) {
+  // Static fallback: same palette, no scene, no download of a 3.7 MB model.
+  document.getElementById("placeholder").innerHTML = `
+    <div>
+      <h1>DropView</h1>
+      <p>Static mode (reduced motion is on). The interactive 3D stage is
+      skipped on purpose — reload with motion allowed to orbit models.</p>
+    </div>`;
+  document.getElementById("panel").style.display = "none";
+  document.getElementById("hud").style.display = "none";
+  throw new Error("reduced-motion: static fallback shown"); // halts module
+}
+
+/* ------------------------------------------------------------------
+   1. Lazy init: build the renderer only when the stage is visible.
+------------------------------------------------------------------ */
+let booted = false;
+const observer = new IntersectionObserver((entries) => {
+  if (entries[0].isIntersecting && !booted) { booted = true; init(); observer.disconnect(); }
+}, { threshold: 0.15 });
+observer.observe(stage);
+
+const DEFAULT_MODEL =
+  "https://raw.githubusercontent.com/KhronosGroup/glTF-Sample-Assets/main/Models/DamagedHelmet/glTF-Binary/DamagedHelmet.glb";
+
+/* Everything below runs inside init(), after the user can see the stage. */
+function init() {
+  document.getElementById("placeholder").remove();
+
+  /* ---- 2. Renderer, camera, controls ------------------------------ */
+  const canvas = document.createElement("canvas");
+  stage.appendChild(canvas);
+
+  const renderer = new THREE.WebGLRenderer({ canvas, antialias: true });
+  // Perf: cap DPR. On a 3× phone screen, 1.75 looks identical for lit
+  // geometry and saves ~3× the fragment work.
+  renderer.setPixelRatio(Math.min(devicePixelRatio || 1, 1.75));
+  renderer.setSize(innerWidth, innerHeight);
+  renderer.toneMapping = THREE.ACESFilmicToneMapping;
+  renderer.shadowMap.enabled = true;
+  renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+
+  const scene = new THREE.Scene();
+  scene.background = new THREE.Color(0x0f1115);
+
+  const camera = new THREE.PerspectiveCamera(45, innerWidth / innerHeight, 0.01, 100);
+  camera.position.set(0, 0.9, 2.6);
+
+  const controls = new OrbitControls(camera, canvas); // touch = 1-finger orbit, 2-finger zoom
+  controls.enableDamping = true;
+  controls.autoRotate = true;
+  controls.autoRotateSpeed = 1.0;
+  controls.maxPolarAngle = Math.PI * 0.55; // don't go under the floor
+
+  /* ---- 3. Stage: lights + shadow-catcher floor -------------------- */
+  const keyLight = new THREE.DirectionalLight(0xffffff, 2.2);
+  keyLight.position.set(3, 5, 2);
+  keyLight.castShadow = true;
+  keyLight.shadow.mapSize.set(1024, 1024); // 1024 is plenty for a turntable
+  keyLight.shadow.camera.left = keyLight.shadow.camera.bottom = -3;
+  keyLight.shadow.camera.right = keyLight.shadow.camera.top = 3;
+  keyLight.shadow.bias = -0.0005;
+  scene.add(keyLight);
+
+  const rimLight = new THREE.DirectionalLight(0x88aaff, 0.8);
+  rimLight.position.set(-3, 2, -3);
+  scene.add(rimLight);
+
+  const floor = new THREE.Mesh(
+    new THREE.CircleGeometry(6, 48),
+    new THREE.ShadowMaterial({ opacity: 0.35 })
+  );
+  floor.rotation.x = -Math.PI / 2;
+  floor.receiveShadow = true;
+  scene.add(floor);
+
+  // Environment lighting: PMREM of a synthetic room — zero extra downloads.
+  const pmrem = new THREE.PMREMGenerator(renderer);
+  const envTex = pmrem.fromScene(new RoomEnvironment(), 0.04).texture;
+
+  /* ---- 4. Model loading: auto-center + auto-scale ------------------ */
+  const loader = new GLTFLoader();
+  const holder = new THREE.Group(); // we scale/reposition THIS, not the model
+  scene.add(holder);
+
+  let materials = []; // every material of the current model, for the configurator
+
+  function adoptModel(root, name) {
+    // Free GPU memory from a previously dropped model before replacing it.
+    holder.traverse((o) => {
+      if (o.isMesh) {
+        o.geometry.dispose();
+        for (const m of Array.isArray(o.material) ? o.material : [o.material]) m.dispose();
+      }
+    });
+    holder.clear();
+    holder.rotation.set(0, 0, 0);
+    materials = [];
+
+    root.traverse((o) => {
+      if (!o.isMesh) return;
+      o.castShadow = o.receiveShadow = true;
+      for (const m of Array.isArray(o.material) ? o.material : [o.material]) {
+        materials.push(m); // note: we mutate, we don't clone — configurator edits the real thing
+      }
+    });
+
+    // Auto-fit: center on origin, scale so the largest dimension is ~1.6 units.
+    const box = new THREE.Box3().setFromObject(root);
+    const size = box.getSize(new THREE.Vector3());
+    const center = box.getCenter(new THREE.Vector3());
+    const scale = 1.6 / Math.max(size.x, size.y, size.z);
+    root.scale.setScalar(scale);
+    root.position.sub(center.multiplyScalar(scale)); // center at origin
+    // Sit the model on the floor, not through it.
+    root.position.y -= new THREE.Box3().setFromObject(root).min.y;
+
+    holder.add(root);
+    applyConfig();
+    document.getElementById("model-name").textContent = name;
+  }
+
+  function loadFromUrl(url, name, revoke) {
+    loader.load(
+      url,
+      (gltf) => { if (revoke) URL.revokeObjectURL(url); adoptModel(gltf.scene, name); },
+      undefined, // onProgress: the built-in HUD shows cost, not download %
+      () => {
+        hud("model failed to load — try another .glb");
+        if (revoke) URL.revokeObjectURL(url);
+      }
+    );
+  }
+
+  loadFromUrl(DEFAULT_MODEL, "Damaged Helmet (sample)");
+
+  /* ---- 5. Configurator ---------------------------------------------- */
+  const ui = {
+    color: document.getElementById("color"),
+    metalness: document.getElementById("metalness"),
+    roughness: document.getElementById("roughness"),
+    wireframe: document.getElementById("wireframe"),
+    preset: document.getElementById("preset"),
+    speed: document.getElementById("speed"),
+    reset: document.getElementById("reset"),
+  };
+
+  function applyConfig() {
+    for (const m of materials) {
+      if (m.color) m.color.set(ui.color.value);
+      if ("metalness" in m) m.metalness = parseFloat(ui.metalness.value);
+      if ("roughness" in m) m.roughness = parseFloat(ui.roughness.value);
+      m.wireframe = ui.wireframe.checked;
+    }
+    document.getElementById("metalness-v").textContent = parseFloat(ui.metalness.value).toFixed(2);
+    document.getElementById("roughness-v").textContent = parseFloat(ui.roughness.value).toFixed(2);
+  }
+
+  function applyPreset() {
+    const p = ui.preset.value;
+    if (p === "studio") {
+      scene.environment = envTex;
+      scene.background.set(0x0f1115);
+      keyLight.intensity = 0.4; rimLight.intensity = 0.2; // env does the work
+    } else if (p === "void") {
+      scene.environment = null;
+      scene.background.set(0x05070f);
+      keyLight.intensity = 2.6; rimLight.intensity = 1.6;
+    } else { // warm dusk
+      scene.environment = envTex;
+      scene.background.set(0x1a120b);
+      keyLight.intensity = 1.2; rimLight.intensity = 0.4;
+      keyLight.color.set(0xffd9a0);
+      return void (rimLight.color.set(0xff9a66));
+    }
+    keyLight.color.set(0xffffff); rimLight.color.set(0x88aaff);
+  }
+
+  for (const el of [ui.color, ui.metalness, ui.roughness, ui.wireframe]) {
+    el.addEventListener("input", applyConfig);
+  }
+  ui.preset.addEventListener("change", applyPreset);
+  ui.speed.addEventListener("input", () => {
+    controls.autoRotateSpeed = parseFloat(ui.speed.value);
+    document.getElementById("speed-v").textContent = parseFloat(ui.speed.value).toFixed(1);
+  });
+  ui.reset.addEventListener("click", () => {
+    ui.color.value = "#cccccc"; ui.metalness.value = 0.9; ui.roughness.value = 0.4;
+    ui.wireframe.checked = false; ui.preset.value = "studio"; ui.speed.value = 1;
+    controls.autoRotateSpeed = 1;
+    camera.position.set(0, 0.9, 2.6);
+    applyConfig(); applyPreset();
+  });
+
+  applyPreset(); // default: studio
+
+  /* ---- 6. Drag & drop ----------------------------------------------- */
+  const DROP_EXT = /\.(glb|gltf)$/i;
+  addEventListener("dragover", (e) => { e.preventDefault(); document.body.classList.add("dragging"); });
+  addEventListener("dragleave", (e) => { if (e.relatedTarget === null) document.body.classList.remove("dragging"); });
+  addEventListener("drop", (e) => {
+    e.preventDefault();
+    document.body.classList.remove("dragging");
+    const file = e.dataTransfer.files && e.dataTransfer.files[0];
+    if (!file) return;
+    if (!DROP_EXT.test(file.name)) { hud("only .glb / .gltf files, sorry"); return; }
+    loadFromUrl(URL.createObjectURL(file), file.name, true);
+  });
+
+  /* ---- 7. Render loop with pause-on-hidden -------------------------- */
+  let rafId = 0, running = false;
+  function loop() {
+    controls.update(); // required for damping + autoRotate
+    renderer.render(scene, camera);
+    rafId = requestAnimationFrame(loop);
+  }
+  function start() { if (!running) { running = true; loop(); } }
+  function stop()  { running = false; cancelAnimationFrame(rafId); }
+
+  document.addEventListener("visibilitychange", () => {
+    document.hidden ? stop() : start();
+  });
+  addEventListener("resize", () => {
+    camera.aspect = innerWidth / innerHeight;
+    camera.updateProjectionMatrix();
+    renderer.setSize(innerWidth, innerHeight);
+  });
+
+  start();
+
+  /* ---- 8. Perf HUD: the FE-10 lens, always on ------------------------ */
+  const hudEl = document.getElementById("hud");
+  function hud(msg) { hudEl.textContent = msg; }
+  setInterval(() => {
+    if (!running) return;
+    const i = renderer.info;
+    hud(`calls ${i.render.calls}  tris ${(i.render.triangles / 1000).toFixed(0)}k  `
+      + `geom ${i.memory.geometries}  tex ${i.memory.textures}`);
+  }, 500);
+}
+</script>
+</body>
+</html>
